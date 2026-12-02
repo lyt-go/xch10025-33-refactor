@@ -38,12 +38,23 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
+  options: { remark?: string; todoId?: number; credentialId?: number } = {},
 ): Promise<ActionResult> {
+  const body: Record<string, unknown> = { action }
+  if (options.remark !== undefined) body.remark = options.remark
+  if (options.todoId !== undefined) body.todo_id = options.todoId
+  if (options.credentialId !== undefined) body.credential_id = options.credentialId
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify(body),
   })
   return await response.json()
+}
+
+export async function getEntry(key: string, id: number): Promise<EntryRow> {
+  const response = await request(`/api/${key}/${id}`)
+  if (!response.ok) throw new Error('业务记录读取失败')
+  return (await response.json()) as EntryRow
 }
 
 export async function downloadEntries(

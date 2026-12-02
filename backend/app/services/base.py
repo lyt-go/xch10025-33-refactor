@@ -6,6 +6,19 @@ from typing import Any
 from app.store import store
 
 
+class ActionOutcome(tuple):
+    """动作结果：保持 ``(entry, message)`` 二元组解包习惯，
+    同时通过 ``meta`` 携带动作归属信息（如回收凭据、阻塞位置快照）。"""
+
+    def __new__(cls, entry: dict[str, Any] | None, message: str,
+                meta: dict[str, Any] | None = None):
+        obj = tuple.__new__(cls, (entry, message))
+        obj.meta = meta or {}
+        return obj
+
+    meta: dict[str, Any]
+
+
 class BaseModuleService:
     MODULE = ""
     ENTITY = ""
@@ -98,9 +111,15 @@ class BaseModuleService:
                     errors.append(f"{field_name}「{value}」状态为「{current_status}」，需要状态为「{allowed}」")
         return errors
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        remark: str | None = None,
+    ) -> ActionOutcome:
         with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+            entry, message = self._run_action(entry_id, action)
+        return ActionOutcome(entry, message)
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)

@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.services.base import BaseModuleService
+from app.services.base import ActionOutcome, BaseModuleService
+from app.services.recycling_flow import build_blocker, recycling_flow
 from app.store import store
 
 
@@ -21,6 +22,63 @@ class TrackingDeviceService(BaseModuleService):
     CROSS_VALIDATE = {
         "佩戴对象": ("species_register", "物种名称", ["已入库", "已更新", "已存档"]),
     }
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        remark: str | None = None,
+    ) -> ActionOutcome:
+        """回收设备走凭据化流程：每次提交都固化当次回执与阻塞位置快照。
+
+        其余动作保持基类事务与状态流转不变，原 API 路径和回执文案不变。
+        """
+        if action != "回收设备":
+            return super().run_action(entry_id, action, remark)
+
+        with store.edit(self.MODULE):
+            device = self.get_entry(entry_id)
+            if device is None:
+                return ActionOutcome(
+                    None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+                )
+
+            dev_code = str(device.get("设备编号", ""))
+            loc_rows = store.rows("location_record")
+            abnormal = [
+                row for row in loc_rows
+                if str(row.get("设备编号", "")) == dev_code
+                and row.get("status") == "异常数据"
+            ]
+
+            if abnormal:
+                # 原拒绝说明保持既有回执文案；具体阻塞位置由快照结构化返回。
+                message = (
+                    f"设备{dev_code}仍有{len(abnormal)}条异常位置记录未处理，"
+                    "请先处理异常数据"
+                )
+                blockers = [build_blocker(row, message) for row in abnormal]
+                attempt = recycling_flow.record_attempt(
+                    device=device, ok=False, message=message, blockers=blockers
+                )
+                return ActionOutcome(
+                    None,
+                    message,
+                    {"credential": attempt, "blockers": blockers},
+                )
+
+            device["status"] = "已回收"
+            device["pending"] = False
+            device["abnormal"] = device.get("电池续航", "") == "已耗尽"
+            message = f"{self.ENTITY}已回收"
+            attempt = recycling_flow.record_attempt(
+                device=device, ok=True, message=message, blockers=[]
+            )
+            return ActionOutcome(
+                device,
+                message,
+                {"credential": attempt, "blockers": []},
+            )
 
     def _run_action(self, entry_id: int, action: str):
         entry = self.get_entry(entry_id)

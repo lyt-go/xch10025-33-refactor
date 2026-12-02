@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.services.base import BaseModuleService
+from app.services.base import ActionOutcome, BaseModuleService
+from app.services.recycling_flow import recycling_flow
 from app.store import store
 
 
@@ -22,13 +23,31 @@ class LocationRecordService(BaseModuleService):
         "设备编号": ("tracking_device", "设备编号", ["已部署", "信号正常"]),
     }
 
-    def _run_action(self, entry_id: int, action: str):
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        remark: str | None = None,
+    ) -> ActionOutcome:
+        """位置动作仍走原接口与原回执；成功后把该位置关联的交接待办办结。"""
+        with store.edit(self.MODULE):
+            entry, message = self._run_action(entry_id, action, remark)
+        if entry is not None:
+            recycling_flow.complete_for_location(entry_id, action, message)
+        return ActionOutcome(entry, message)
+
+    def _run_action(self, entry_id: int, action: str, remark: str | None = None):
         entry = self.get_entry(entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在"
         target = self.ACTION_RULES.get(action)
         if target is None:
             return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+
+        # 位置详情续办时提交的异常说明写入原「备注说明」字段，
+        # 「标注异常」的既有校验与回执文案保持不变。
+        if remark is not None and str(remark).strip():
+            entry["备注说明"] = str(remark).strip()
 
         dev_code = str(entry.get("设备编号", ""))
         speed_raw = str(entry.get("移动速度", "0")).replace("km/h", "").strip()
@@ -53,10 +72,11 @@ class LocationRecordService(BaseModuleService):
 
         if action == "重采样数据":
             # 重采样归为异常数据
-            entry["abnormal"] = True
             entry["pending"] = False
 
         entry["status"] = target
+        # 异常标记跟随当前状态：清洗/标注把异常办结后清除，重采样置为异常。
+        entry["abnormal"] = target == "异常数据"
         entry["pending"] = target not in ("已标注", "异常数据")
         return entry, f"{self.ENTITY}已{action}"
 

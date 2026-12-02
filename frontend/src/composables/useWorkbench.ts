@@ -7,7 +7,19 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { ActionResult, EntryRow, RecyclingCredential } from '@/data/types'
+import { useWorkflowStore } from '@/composables/useWorkflowStore'
+
+/** 一次动作提交的归属回执：与列表查询错误分开存放，始终按原服务端回执展示。 */
+export interface ActionReceipt {
+  uid: number
+  action: string
+  rowId: number
+  ok: boolean
+  message: string
+  at: string
+  credential: RecyclingCredential | null
+}
 
 export const availableRoles = ['张凤龙', '李雪茹', '陈小东', '王国栋', '刘洋', '扎西']
 
@@ -112,6 +124,54 @@ export function useWorkbench(moduleKey: () => string) {
   const expandedRow = ref<EntryRow | null>(null)
   const currentRole = ref('')
 
+  const workflow = useWorkflowStore()
+
+  // 动作回执独立于列表加载错误（errorMessage 只承载查询/登记/导出等读取反馈）。
+  const receipts = ref<ActionReceipt[]>([])
+  const latestReceipt = computed(() => receipts.value[0] ?? null)
+  let receiptSequence = 0
+
+  // 回收凭据面板状态：book=全部凭据；deviceId 限定某台设备；focusId 高亮指定凭据。
+  const credPanelOpen = ref(false)
+  const credPanelDeviceId = ref<number | null>(null)
+  const credPanelFocusId = ref<number | null>(null)
+
+  function dismissReceipt(uid?: number) {
+    if (uid === undefined) receipts.value = []
+    else receipts.value = receipts.value.filter((item) => item.uid !== uid)
+  }
+
+  function openCredentialBook() {
+    credPanelDeviceId.value = null
+    credPanelFocusId.value = null
+    credPanelOpen.value = true
+    void workflow.refreshCredentials()
+  }
+
+  function openDeviceCredentials(row: EntryRow) {
+    const deviceId = Number(row.id)
+    credPanelDeviceId.value = deviceId
+    credPanelFocusId.value = null
+    credPanelOpen.value = true
+    void workflow.refreshCredentials(deviceId)
+  }
+
+  function openCredential(credential: RecyclingCredential | number) {
+    if (typeof credential === 'number') {
+      credPanelDeviceId.value = null
+      credPanelFocusId.value = credential
+    } else {
+      credPanelDeviceId.value = credential.device_id
+      credPanelFocusId.value = credential.id
+    }
+    credPanelOpen.value = true
+    void workflow.refreshCredentials(credPanelDeviceId.value ?? undefined)
+  }
+
+  function closeCredentialPanel() {
+    credPanelOpen.value = false
+  }
+
   const canCreate = computed(() => {
     if (!currentRole.value) return true
     return (roleModules[currentRole.value] || []).includes(moduleKey())
@@ -191,18 +251,25 @@ export function useWorkbench(moduleKey: () => string) {
     createWarnings.value[field] = `关联模块：${ref.module}(${ref.field})`
   }
 
+  // 查询归属：每次加载递增序号并快照当时的筛选条件。
+  // 迟到的旧条件响应要么序号落后，要么条件已变化，一律不得写入当前列表。
   let requestNumber = 0
 
   async function reload() {
+    const snapshotFilters = { ...filters.value }
+    const queryKey = JSON.stringify(snapshotFilters)
     const current = ++requestNumber
     errorMessage.value = ''
     try {
-      const payload = await listEntries(meta.value.key, filters.value)
+      const payload = await listEntries(meta.value.key, snapshotFilters)
       if (current !== requestNumber) return
+      if (JSON.stringify(filters.value) !== queryKey) return
       rows.value = payload.items
       total.value = payload.total
     } catch (error) {
-      if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
+      if (current !== requestNumber) return
+      if (JSON.stringify(filters.value) !== queryKey) return
+      errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
     }
   }
 
@@ -246,18 +313,53 @@ export function useWorkbench(moduleKey: () => string) {
     }
   }
 
-  async function runAction(action: string, row: EntryRow) {
-    errorMessage.value = ''
+  async function runAction(
+    action: string,
+    row: EntryRow,
+    options: { remark?: string } = {},
+  ): Promise<ActionResult | null> {
+    const uid = ++receiptSequence
     try {
-      const result = await applyAction(meta.value.key, Number(row.id), action)
-      if (!result.ok) throw new Error(result.message)
+      const result = await applyAction(meta.value.key, Number(row.id), action, {
+        remark: options.remark,
+      })
+      const receipt: ActionReceipt = {
+        uid,
+        action,
+        rowId: Number(row.id),
+        ok: result.ok,
+        message: result.message,
+        at: new Date().toISOString(),
+        credential: result.credential ?? null,
+      }
+      receipts.value.unshift(receipt)
+      if (receipts.value.length > 6) receipts.value.length = 6
+      if (result.credential) workflow.upsertCredential(result.credential)
+
+      // 业务受阻（如回收被异常位置阻塞）也是服务端已处理的回执：
+      // 保留原消息与凭据，不刷新列表也不抛成查询错误。
+      if (!result.ok) return result
       await reload()
+      return result
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : '操作失败'
+      const message = error instanceof Error ? error.message : '操作失败'
+      receipts.value.unshift({
+        uid,
+        action,
+        rowId: Number(row.id),
+        ok: false,
+        message: `请求未送达：${message}`,
+        at: new Date().toISOString(),
+        credential: null,
+      })
+      return null
     }
   }
 
-  onMounted(reload)
+  onMounted(() => {
+    void reload()
+    void workflow.refreshAll()
+  })
   watch(moduleKey, reload)
 
   return {
@@ -289,5 +391,17 @@ export function useWorkbench(moduleKey: () => string) {
     submitCreate,
     runAction,
     reload,
+    // 动作回执与回收凭据归属
+    receipts,
+    latestReceipt,
+    dismissReceipt,
+    credPanelOpen,
+    credPanelDeviceId,
+    credPanelFocusId,
+    openCredentialBook,
+    openDeviceCredentials,
+    openCredential,
+    closeCredentialPanel,
+    workflow,
   }
 }

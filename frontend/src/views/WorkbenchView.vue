@@ -10,6 +10,15 @@
           <option value="">全部角色</option>
           <option v-for="r in availableRoles" :key="r" :value="r">{{ r }}</option>
         </select>
+        <button
+          v-if="meta.key === 'tracking_device'"
+          class="btn"
+          data-testid="credential-book-open"
+          type="button"
+          @click="openCredentialBook"
+        >
+          回收凭据簿
+        </button>
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate" :disabled="!canCreate">
           登记{{ meta.entity }}
         </button>
@@ -18,6 +27,37 @@
         </button>
       </div>
     </header>
+
+    <!-- 动作回执区：只归属动作（含回收凭据），与列表查询加载反馈分开 -->
+    <div
+      v-if="latestReceipt"
+      class="receipt-banner"
+      :class="latestReceipt.ok ? 'receipt-ok' : 'receipt-fail'"
+      data-testid="action-receipt"
+      :data-ok="String(latestReceipt.ok)"
+    >
+      <span class="receipt-icon" aria-hidden="true">{{ latestReceipt.ok ? '✓' : '!' }}</span>
+      <div class="receipt-body">
+        <span class="receipt-action">{{ latestReceipt.action }} · 记录 #{{ latestReceipt.rowId }}</span>
+        <span class="receipt-message" data-testid="action-receipt-message">{{ latestReceipt.message }}</span>
+        <button
+          v-if="latestReceipt.credential"
+          class="link receipt-cred-link"
+          type="button"
+          :data-testid="`receipt-credential-${latestReceipt.credential.id}`"
+          @click="openCredential(latestReceipt.credential)"
+        >
+          查看回收凭据 {{ latestReceipt.credential.code }}
+        </button>
+      </div>
+      <button
+        class="receipt-close"
+        type="button"
+        aria-label="关闭回执"
+        data-testid="receipt-close"
+        @click="dismissReceipt(latestReceipt.uid)"
+      >×</button>
+    </div>
 
     <!-- 数据链路导航 -->
     <div v-if="crossRefs.length" class="link-nav">
@@ -74,6 +114,17 @@
             <span class="status-badge" :class="`status-${String(row.status).replace(/\s/g,'-')}`">
               {{ row.status }}
             </span>
+            <span
+              v-for="todo in workflow.todosForLocation(Number(row.id))"
+              :key="todo.id"
+              class="source-tag"
+              :class="{ 'source-tag-done': todo.status !== 'open' }"
+              :data-testid="`source-tag-${row.id}`"
+              :data-todo-id="todo.id"
+              :title="`回收凭据 ${todo.credential_code} 的交接${todo.status === 'open' ? '待提交处置' : '已处置'}`"
+            >
+              办理来源：{{ todo.credential_code }}<template v-if="todo.status !== 'open'">·已处置</template>
+            </span>
           </td>
           <td class="cross-refs">
             <span v-if="getRowRefs(row).length" class="ref-count" @click="toggleRowRefs(row)">
@@ -82,6 +133,24 @@
             <span v-else class="no-ref">—</span>
           </td>
           <td class="row-actions">
+            <button
+              v-if="meta.key === 'location_record'"
+              class="link row-detail-link"
+              type="button"
+              :data-testid="`location-detail-btn-${row.id}`"
+              @click="openLocationDetail(row)"
+            >
+              详情
+            </button>
+            <button
+              v-if="meta.key === 'tracking_device'"
+              class="link cred-row-link"
+              type="button"
+              :data-testid="`recycling-credential-${row.id}`"
+              @click="openDeviceCredentials(row)"
+            >
+              回收凭据
+            </button>
             <button
               v-for="action in getAvailableActions(row)"
               :key="action"
@@ -144,24 +213,93 @@
       <button class="btn" @click="expandedRow = null">关闭</button>
     </div>
 
+    <!-- 位置详情：可携带回收凭据接手续办同一位置异常 -->
+    <LocationDetailPanel
+      v-if="detailId !== null"
+      :key="`location-detail-${detailId}-${detailCredentialId ?? 'direct'}`"
+      :location-id="detailId"
+      :credential-id="detailCredentialId"
+      :meta="meta"
+      :run-action="runAction"
+      @close="closeLocationDetail"
+      @changed="reload"
+    />
+
+    <!-- 回收凭据簿 / 单设备凭据 -->
+    <CredentialPanel
+      v-if="credPanelOpen"
+      :device-id="credPanelDeviceId"
+      :focus-id="credPanelFocusId"
+      @close="closeCredentialPanel"
+    />
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="list-error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
+import { ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
 import { availableRoles, useWorkbench } from '@/composables/useWorkbench'
+import CredentialPanel from '@/components/CredentialPanel.vue'
+import LocationDetailPanel from '@/components/LocationDetailPanel.vue'
+import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
+const route = useRoute()
+const router = useRouter()
 const {
   meta, rows, total, errorMessage, filters, filterFields, showCreate, creating,
   createValues, createWarnings, expandedRow, currentRole, canCreate, crossRefs,
   stats, statusSummary, getRowRefs, toggleRowRefs, getAvailableActions,
   isWarnAction, isActionDisabled, onFieldChange, resetFilters, exportRows,
-  openCreate, submitCreate, runAction,
+  openCreate, submitCreate, runAction, reload,
+  latestReceipt, dismissReceipt,
+  credPanelOpen, credPanelDeviceId, credPanelFocusId,
+  openCredentialBook, openDeviceCredentials, openCredential, closeCredentialPanel,
+  workflow,
 } = useWorkbench(() => props.moduleKey)
+
+// 位置详情由查询参数驱动：?detail=<位置id>&credential=<回收凭据id>
+// 同路径下 query 变化不会重建本组件（App 以 $route.path 为 key），
+// 因此位置台自己的筛选条件与未提交内容不会被凭据流程覆盖。
+const detailId = ref<number | null>(null)
+const detailCredentialId = ref<number | null>(null)
+
+function parseId(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null
+  const parsed = Number(Array.isArray(value) ? value[0] : value)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function syncRouteQuery(): void {
+  detailId.value = parseId(route.query.detail)
+  detailCredentialId.value = parseId(route.query.credential)
+  // 设备页支持 ?credential=<id> 直接重开原回收凭据。
+  if (
+    meta.value.key === 'tracking_device'
+    && detailCredentialId.value !== null
+    && detailId.value === null
+  ) {
+    openCredential(detailCredentialId.value)
+  }
+}
+
+watch(() => route.query, syncRouteQuery, { immediate: true })
+
+function openLocationDetail(row: EntryRow): void {
+  void router.push({ query: { detail: String(row.id) } })
+}
+
+function closeLocationDetail(): void {
+  detailId.value = null
+  detailCredentialId.value = null
+  void router.replace({ query: {} })
+}
 </script>
 
 <style scoped>
@@ -249,4 +387,65 @@ const {
 .field-warn { color: #b45309; font-weight: normal; }
 .legend-item { margin-right: 12px; color: #94a3b8; font-size: 12px; }
 .legend-active { color: #1f2937; font-weight: 500; }
+
+/* 动作回执横幅：与页脚的列表查询错误分开 */
+.receipt-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 4px 0 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid;
+  font-size: 13px;
+}
+.receipt-banner.receipt-ok { background: #ecfdf3; border-color: #86efac; color: #166534; }
+.receipt-banner.receipt-fail { background: #fff1f2; border-color: #fda4af; color: #9f1239; }
+.receipt-icon {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 12px;
+  background: currentColor;
+  color: #fff;
+  margin-top: 1px;
+}
+.receipt-ok .receipt-icon { background: #16a34a; }
+.receipt-fail .receipt-icon { background: #e11d48; }
+.receipt-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.receipt-action { font-weight: 600; }
+.receipt-message { line-height: 1.5; }
+.receipt-cred-link { align-self: flex-start; font-weight: 600; margin-top: 2px; }
+.receipt-close {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.6;
+}
+.receipt-close:hover { opacity: 1; }
+
+/* 位置行上的回收办理来源标签（接手后才出现） */
+.source-tag {
+  display: inline-block;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-radius: 8px;
+  padding: 1px 8px;
+  background: #e0e7ff;
+  color: #3730a3;
+  border: 1px solid #c7d2fe;
+  white-space: nowrap;
+}
+.source-tag.source-tag-done { background: #dcfce7; color: #166534; border-color: #86efac; }
+.row-detail-link, .cred-row-link { font-weight: 600; margin-right: 2px; }
+.cred-row-link { color: #175849; }
 </style>
